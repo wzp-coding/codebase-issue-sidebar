@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Codebase Issue 侧栏 · 通用版
 // @namespace    codebase-issue-sidebar
-// @version      2.0.1
-// @description  仓库 Issue 列表和详情使用全仓目录；Dashboard 使用当前视图已渲染的 Issue，支持跨仓跳转、搜索和按视图隔离。
+// @version      2.1.0
+// @description  仓库 Issue 列表和详情使用全仓目录；Dashboard 使用当前视图已渲染的 Issue，支持搜索、组合筛选及按更新或创建日期快速筛选。
 // @match        https://code.byted.org/*
 // @grant        none
 // @run-at       document-idle
@@ -53,7 +53,7 @@
     const { signal } = controller;
     const isCurrent = () => !signal.aborted && route(location.pathname).scope === scope;
     const KEY = `codebase:issue-sidebar:6:${encodeURIComponent(scope)}`;
-    const SNAPSHOT_KEY = `${KEY}:snapshot`;
+    const SNAPSHOT_KEY = `${KEY}:snapshot`; // Keep v2.0 filters; refresh legacy snapshots once for timestamps.
     const FILTER_KEYS = {
       query: `${KEY}:query`,
       status: `${KEY}:status-set`,
@@ -83,6 +83,54 @@
     const setStore = (key, value) => { try { sessionStorage.setItem(key, value); } catch { /* Keep in memory. */ } };
     const compact = window.matchMedia('(max-width: 1024px)');
     const normalize = (text) => (text || '').toString().trim().replace(/\s+/g, ' ');
+    // Local calendar days, not rolling 24-hour periods (including across DST).
+    const presets = new Map([['today','今天'], ['yesterday','昨天'], ['three','近三天'], ['week','近一周']]);
+    const midnight = (offset, now = new Date()) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    function timeRange(preset, now = new Date()) {
+      const from = {today: 0, yesterday: -1, three: -2, week: -6}[preset];
+      return from === undefined ? null : [midnight(from, now), midnight(preset === 'yesterday' ? 0 : 1, now)];
+    }
+    function timestamp(value) {
+      if (typeof value !== 'string' && typeof value !== 'number') return null;
+      const s = String(value).trim();
+      if (!s) return null;
+      if (/^\d{10}(?:\.\d+)?$|^\d{13}$|^\d{16}$|^\d{19}$/.test(s)) {
+        const n = Number(s), digits = s.split('.')[0].length;
+        return digits <= 10 ? n * 1000 : n / 10 ** (digits - 13);
+      }
+      const isoDate = /^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?(?:$|\s|T)/.exec(s);
+      if (isoDate) {
+        const [,y,m,d] = isoDate, local = new Date(+y,+m-1,+d);
+        if (local.getFullYear() !== +y || local.getMonth() + 1 !== +m || local.getDate() !== +d) return null;
+        if (s === isoDate[0].trim()) return local.getTime();
+        const rest = s.slice(isoDate[0].trimEnd().replace(/T$/, '').length).trim().replace(/^T/, '');
+        const ms = Date.parse(`${y}-${m.padStart(2,'0')}-${d.padStart(2,'0')}T${rest}`);
+        return Number.isFinite(ms) ? ms : null;
+      }
+      if (/^(今天|today)(?:\s|$)/i.test(s)) return midnight(0);
+      if (/^(昨天|yesterday)(?:\s|$)/i.test(s)) return midnight(-1);
+      if (/^(刚刚|just now)$/i.test(s)) return midnight(0);
+      const rel = /^(\d+)\s*(秒钟?|分钟|小时|天)前$/.exec(s) || /^(\d+)\s+(seconds?|minutes?|hours?|days?) ago$/i.exec(s);
+      if (rel) {
+        const n = Number(rel[1]), unit = rel[2].toLowerCase();
+        if (/^(天|day)/.test(unit)) return midnight(-n);
+        return midnight(0, new Date(Date.now() - n * (/^(小时|hour)/.test(unit) ? 3600000 : /^(分钟|minute)/.test(unit) ? 60000 : 1000)));
+      }
+      // Only parse unambiguous absolute dates in other display formats.
+      if (!/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b/i.test(s) || !/\b\d{4}\b/.test(s)) return null;
+      const ms = Date.parse(s);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    function timeFromCell(cell) {
+      if (!cell) return null;
+      for (const el of [cell, ...cell.querySelectorAll('[datetime],[data-timestamp],[title]')]) {
+        for (const attr of ['datetime','data-timestamp','title']) {
+          const t = timestamp(el.getAttribute(attr));
+          if (t !== null) return t;
+        }
+      }
+      return timestamp(cell.textContent);
+    }
     function hexToRgb(hex) {
       const match = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
       if (!match) return null;
@@ -121,6 +169,10 @@
     let milestoneSet = loadSet(FILTER_KEYS.milestone);
     let labelSet = loadSet(FILTER_KEYS.label);
     let peopleSet = loadSet(FILTER_KEYS.people);
+    let dateField = getStore(`${KEY}:date-field`) === 'createdAt' ? 'createdAt' : 'updatedAt';
+    let datePreset = getStore(`${KEY}:date-preset`) || '';
+    if (!presets.has(datePreset)) datePreset = '';
+    let renderedDay = '';
 
     // The single repo-wide snapshot. All filtering happens on this full set, so
     // the result is identical to server-side filtering, on list and detail pages.
@@ -139,7 +191,7 @@
     function readSnapshot() {
       try {
         const value = JSON.parse(sessionStorage.getItem(SNAPSHOT_KEY) || 'null');
-        if (value && Array.isArray(value.items)) return value;
+        if (value && Array.isArray(value.items)) return value.dateSchema === 1 ? value : {...value, fetchedAt: 0};
       } catch { /* Start without a cache. */ }
       return null;
     }
@@ -229,6 +281,8 @@
         id: String(raw.Number),
         title: normalize(raw.Title),
         status: normalize(raw.Status).toLowerCase(),
+        updatedAt: timestamp(raw.UpdatedAt ?? raw.UpdateTime ?? raw.updated_at),
+        createdAt: timestamp(raw.CreatedAt ?? raw.CreateTime ?? raw.created_at),
         labels,
         assignees,
         milestone,
@@ -295,7 +349,7 @@
         snapshot = {
           items: result.items, total: result.total,
           milestones: Array.isArray(result.milestones) ? result.milestones : [],
-          fetchedAt: Date.now(),
+          fetchedAt: Date.now(), dateSchema: 1,
         };
         persistSnapshot();
         scheduleRefresh();
@@ -381,7 +435,7 @@
     // Sidebar markup
     // ---------------------------------------------------------------------------
 
-    const SCRIPT_VERSION = '2.0.1';
+    const SCRIPT_VERSION = '2.1.0';
     const host = document.createElement('aside');
     host.setAttribute('aria-label', 'Issue 目录');
     host.dataset.codebaseIssueSidebarVersion = SCRIPT_VERSION;
@@ -412,7 +466,17 @@
         button:disabled{opacity:.45;cursor:default}
         button:not(:disabled):hover,.back:hover{background:#f4f7fb}
         .refresh{padding:2px 7px;font-size:12px}
-        .filters{display:grid;gap:8px;margin:0 12px 8px}
+        .filters{display:grid;gap:5px;margin:0 10px 6px}
+        .filter-tools{display:flex;align-items:stretch;gap:5px}
+        .filter-tools .search{flex:1;min-width:0;padding:4px 7px}
+        .filter-toggle{flex:none;font-size:12px;padding:3px 7px}
+        .filter-toggle[aria-expanded="true"],.filter-toggle.has-value,.quick-date[aria-pressed="true"]{color:#165dff;background:#e8f3ff;border-color:#9ec4ff}
+        .dates{display:flex;align-items:center;flex-wrap:wrap;gap:3px}
+        .date-field,.quick-date{font:inherit;font-size:12px;color:inherit;border:1px solid var(--color-border-2,#e2e8f0);border-radius:5px;background:var(--color-bg-2,#fff);padding:2px 5px;line-height:18px}
+        .date-field{cursor:pointer;padding:1px 0}
+        .advanced{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+        .advanced .ms-trigger{padding:3px 7px}
+        .date-hint{font-size:11px;line-height:1.4;color:var(--color-text-2,#526174)}
         .search{font:inherit;color:inherit;background:var(--color-bg-2,#fff);width:100%;min-width:0;
           padding:7px 9px;border:1px solid var(--color-border-2,#e2e8f0);border-radius:6px}
         .search:focus{outline:none;border-color:#3871ee;box-shadow:0 0 0 2px rgba(56,113,238,.14)}
@@ -483,18 +547,15 @@
         <div class="top"><strong>Issue 目录 <span class="version">v${SCRIPT_VERSION}</span></strong><span class="top-right"><button type="button" class="refresh" title="重新拉取全仓 Issue">刷新</button><button type="button" class="close" aria-label="收起 Issue 目录">收起</button></span></div>
         <div class="meta" aria-live="polite"></div>
         <div class="filters">
-          <input class="search" type="search" aria-label="按 Issue 编号或标题搜索" placeholder="搜索编号或标题">
-          <div class="filter-row">
-            <label class="filter-label"><span>状态</span><div class="ms" data-dd="status"></div></label>
+          <div class="filter-tools"><input class="search" type="search" aria-label="按 Issue 编号或标题搜索" placeholder="搜索编号或标题">
+            <button type="button" class="filter-toggle" aria-expanded="false" aria-controls="advanced-filters">筛选 ▾</button></div>
+          <div class="dates" role="group" aria-label="快捷日期（本地自然日）">
+            <select class="date-field" aria-label="日期筛选依据" title="按更新时间或创建时间筛选"><option value="updatedAt">更新</option><option value="createdAt">创建</option></select>
+            ${[...presets].map(([k,v]) => `<button class="quick-date" type="button" data-preset="${k}" aria-pressed="false" title="${v}；再次点击取消">${v}</button>`).join('')}
           </div>
-          <div class="filter-row">
-            <label class="filter-label"><span>里程碑</span><div class="ms" data-dd="milestone"></div></label>
-          </div>
-          <div class="filter-row">
-            <label class="filter-label"><span>标签</span><div class="ms" data-dd="label"></div></label>
-          </div>
-          <div class="filter-row">
-            <label class="filter-label"><span>负责人</span><div class="ms" data-dd="people"></div></label>
+          <div class="date-hint" hidden></div>
+          <div class="advanced" id="advanced-filters" hidden>
+            ${['status','milestone','label','people'].map(key => `<div class="filter-row ms" data-dd="${key}"></div>`).join('')}
           </div>
         </div>
         <ul class="items"></ul>
@@ -513,6 +574,22 @@
     const peopleRoot = $('[data-dd="people"]');
     const itemsEl = $('.items');
 
+    const advanced = $('.advanced'), toggle = $('.filter-toggle'), basis = $('.date-field'), dateHint = $('.date-hint');
+    const chips = [...shadow.querySelectorAll('.quick-date')];
+    basis.value = dateField;
+    toggle.addEventListener('click', () => {
+      activeDropdown?.close();
+      advanced.hidden = !advanced.hidden;
+      toggle.setAttribute('aria-expanded', String(!advanced.hidden));
+      render(route(location.pathname));
+    });
+    function changeDate(preset, field) {
+      datePreset = preset; dateField = field;
+      setStore(`${KEY}:date-preset`, preset); setStore(`${KEY}:date-field`, field);
+      render(route(location.pathname));
+    }
+    basis.addEventListener('change', () => changeDate(datePreset, basis.value));
+    for (const chip of chips) chip.addEventListener('click', () => changeDate(chip.dataset.preset === datePreset ? '' : chip.dataset.preset, dateField));
     search.value = query;
     if (dashboard) {
       refreshBtn.title = '重新读取当前面板已渲染的 Issue';
@@ -641,8 +718,10 @@
           activeDropdown = api;
           // Fixed positioning (the panel is clipped by the scroll container otherwise).
           const rect = trigger.getBoundingClientRect();
-          panelEl.style.minWidth = `${rect.width}px`;
-          panelEl.style.left = `${rect.left}px`;
+          const width = Math.min(Math.max(210, rect.width), window.innerWidth - 16);
+          panelEl.style.width = `${width}px`;
+          panelEl.style.minWidth = '0';
+          panelEl.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
           let top = rect.bottom + 4;
           panelEl.style.visibility = 'hidden';
           panelEl.hidden = false;
@@ -853,7 +932,9 @@
           return (chips.length ? [...new Set(chips)] : text(el).split(/[,，、]/).map(normalize)).filter(x => x && !/^[-—]$/.test(x));
         };
         const milestone = pieces(cell(/里程碑|milestone/i))[0];
-        byKey.set(key, { key, id, repo, href, title, status, milestone: milestone ? {id: milestone, title: milestone} : null,
+        const updatedAt = timeFromCell(cell(/更新(?:时间|日期)?|修改(?:时间|日期)?|\b(?:updated|modified)\b/i));
+        const createdAt = timeFromCell(cell(/创建(?:时间|日期)?|建立(?:时间|日期)?|\bcreated\b/i));
+        byKey.set(key, { key, id, repo, href, title, status, createdAt, updatedAt, milestone: milestone ? {id: milestone, title: milestone} : null,
           labels: pieces(cell(/标签|labels?/i)).map(name => ({name})), assignees: pieces(cell(/负责人|经办人|assignees?/i)).map(name => ({name})) });
         targets.set(key, target);
       }
@@ -896,10 +977,25 @@
       if (signal.aborted || current.scope !== scope) return;
       const all = snapshot?.items || [];
       const tokens = normalize(query).toLowerCase().split(' ').filter(Boolean);
-      const isFiltered = tokens.length > 0 || statusSet.size > 0 || milestoneSet.size > 0 ||
+      const now = new Date(), range = timeRange(datePreset, now);
+      renderedDay = now.toDateString();
+      const count = [statusSet,milestoneSet,labelSet,peopleSet].filter(set => set.size).length;
+      toggle.textContent = `筛选${count ? ` · ${count}` : ''} ${advanced.hidden ? '▾' : '▴'}`;
+      toggle.classList.toggle('has-value', count > 0);
+      const missing = all.filter(item => !Number.isFinite(item[dateField])).length;
+      const unavailable = all.length > 0 && missing === all.length;
+      for (const btn of chips) {
+        btn.setAttribute('aria-pressed', String(datePreset === btn.dataset.preset));
+        btn.disabled = unavailable && !datePreset;
+      }
+      dateHint.hidden = !unavailable && !(datePreset && missing > 0);
+      const fieldName = dateField === 'updatedAt' ? '更新时间' : '创建时间';
+      dateHint.textContent = dateHint.hidden ? '' : unavailable ? (dashboard ? `当前视图未读到${fieldName}，请在表格中显示该列。` : `当前数据未提供${fieldName}。`) : `${missing} 条缺少${fieldName}，未计入日期结果。`;
+      const isFiltered = !!range || tokens.length > 0 || statusSet.size > 0 || milestoneSet.size > 0 ||
         labelSet.size > 0 || peopleSet.size > 0;
 
       const filtered = all.filter((item) => {
+        if (range && (!Number.isFinite(item[dateField]) || item[dateField] < range[0] || item[dateField] >= range[1])) return false;
         // OR within a dimension, AND across dimensions.
         if (statusSet.size && !statusSet.has(item.status)) return false;
         if (milestoneSet.size) {
@@ -986,7 +1082,7 @@
       }
 
       const cacheKey = JSON.stringify([current.type, current.id, snapshot?.fetchedAt, loading, loadError,
-        query, [...statusSet].sort(), [...milestoneSet].sort(), [...labelSet].sort(), [...peopleSet].sort(),
+        query, dateField, datePreset, [...statusSet].sort(), [...milestoneSet].sort(), [...labelSet].sort(), [...peopleSet].sort(),
         filtered.map(i => i.key || i.id)]);
       if (cacheKey === renderKey) return;
       renderKey = cacheKey;
@@ -1080,6 +1176,7 @@
 
     function clearAllFilters() {
       search.value = query = '';
+      datePreset = ''; setStore(`${KEY}:date-preset`, '');
       statusSet = new Set();
       milestoneSet = new Set();
       labelSet = new Set();
@@ -1113,7 +1210,7 @@
         if (main && current.type !== 'other') {
           observer = new MutationObserver(schedule);
           observer.observe(main, { subtree: true, childList: true, characterData: true, attributes: true,
-            attributeFilter: ['href', 'aria-current', 'hidden'] });
+            attributeFilter: ['href', 'aria-current', 'hidden', 'datetime', 'title', 'data-timestamp'] });
         }
       }
       lastLocation = `${location.pathname}${location.search}`;
@@ -1153,7 +1250,7 @@
       check() {
         if (`${location.pathname}${location.search}` !== lastLocation ||
             main !== getRoot() ||
-            (mounted && !host.isConnected)) sync();
+            (mounted && !host.isConnected) || (datePreset && renderedDay !== new Date().toDateString())) sync();
       },
       dispose() {
         inflightToken++;
