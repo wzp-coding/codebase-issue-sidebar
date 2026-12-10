@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Codebase Issue 侧栏 · 通用版
 // @namespace    codebase-issue-sidebar
-// @version      2.1.0
-// @description  仓库 Issue 列表和详情使用全仓目录；Dashboard 使用当前视图已渲染的 Issue，支持搜索、组合筛选及按更新或创建日期快速筛选。
+// @version      2.2.0
+// @description  仓库 Issue 列表和详情使用全仓目录；Dashboard 使用当前视图已渲染的 Issue，支持搜索、组合筛选及按更新时间或创建时间筛选快捷日期和自定义范围。
 // @match        https://code.byted.org/*
 // @grant        none
 // @run-at       document-idle
@@ -86,7 +86,26 @@
     // Local calendar days, not rolling 24-hour periods (including across DST).
     const presets = new Map([['today','今天'], ['yesterday','昨天'], ['three','近三天'], ['week','近一周']]);
     const midnight = (offset, now = new Date()) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    const olderPresets = new Map([['weekAgo','一周前'], ['monthAgo','一个月前']]);
+    function localDate(value) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+      const [y,m,d] = value.split('-').map(Number), day = new Date(0);
+      day.setFullYear(y,m-1,d); day.setHours(0,0,0,0);
+      return y > 0 && day.getFullYear() === y && day.getMonth() === m-1 && day.getDate() === d ? day : null;
+    }
+    function customBounds(start, end) {
+      const a = localDate(start), b = localDate(end);
+      if ((!start && !end) || (start && !a) || (end && !b) || (a && b && +a > +b)) return null;
+      return [a ? +a : -Infinity, b ? midnight(1,b) : Infinity];
+    }
     function timeRange(preset, now = new Date()) {
+      if (preset === 'custom') return customBounds(rangeStart, rangeEnd);
+      if (olderPresets.has(preset)) {
+        const y = now.getFullYear(), m = now.getMonth();
+        const anchor = preset === 'weekAgo' ? new Date(midnight(-7,now)) :
+          new Date(y, m-1, Math.min(now.getDate(), new Date(y,m,0).getDate()));
+        return [olderMode === 'through' ? -Infinity : +anchor, midnight(1,anchor)];
+      }
       const from = {today: 0, yesterday: -1, three: -2, week: -6}[preset];
       return from === undefined ? null : [midnight(from, now), midnight(preset === 'yesterday' ? 0 : 1, now)];
     }
@@ -171,7 +190,9 @@
     let peopleSet = loadSet(FILTER_KEYS.people);
     let dateField = getStore(`${KEY}:date-field`) === 'createdAt' ? 'createdAt' : 'updatedAt';
     let datePreset = getStore(`${KEY}:date-preset`) || '';
-    if (!presets.has(datePreset)) datePreset = '';
+    let rangeStart = getStore(`${KEY}:range-start`) || '', rangeEnd = getStore(`${KEY}:range-end`) || '';
+    let olderMode = getStore(`${KEY}:older-mode`) === 'through' ? 'through' : 'day';
+    if (!presets.has(datePreset) && !olderPresets.has(datePreset) && !(datePreset === 'custom' && customBounds(rangeStart,rangeEnd))) datePreset = '';
     let renderedDay = '';
 
     // The single repo-wide snapshot. All filtering happens on this full set, so
@@ -435,7 +456,7 @@
     // Sidebar markup
     // ---------------------------------------------------------------------------
 
-    const SCRIPT_VERSION = '2.1.0';
+    const SCRIPT_VERSION = '2.2.0';
     const host = document.createElement('aside');
     host.setAttribute('aria-label', 'Issue 目录');
     host.dataset.codebaseIssueSidebarVersion = SCRIPT_VERSION;
@@ -474,6 +495,17 @@
         .dates{display:flex;align-items:center;flex-wrap:wrap;gap:3px}
         .date-field,.quick-date{font:inherit;font-size:12px;color:inherit;border:1px solid var(--color-border-2,#e2e8f0);border-radius:5px;background:var(--color-bg-2,#fff);padding:2px 5px;line-height:18px}
         .date-field{cursor:pointer;padding:1px 0}
+        .range-toggle{font-size:12px;padding:2px 4px;line-height:18px}
+        .range-toggle.has-value{color:#165dff;background:#e8f3ff;border-color:#9ec4ff}
+        .range-box{display:grid;gap:5px;padding:6px;border:1px solid var(--color-border-2,#e2e8f0);border-radius:6px}
+        .older-row,.range-actions{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+        .older-mode,.range-box input{min-width:0;font:inherit;font-size:12px;color:inherit;background:var(--color-bg-2,#fff);border:1px solid var(--color-border-2,#e2e8f0);border-radius:4px}
+        .range-inputs{display:grid;grid-template-columns:1fr 1fr;gap:5px;min-width:0}
+        .range-inputs label{min-width:0;font-size:11px;color:var(--color-text-2,#526174)}
+        .range-inputs input{display:block;width:100%;height:26px;padding:1px 2px}
+        .range-actions button{font-size:12px;padding:2px 6px}
+        .range-error,.range-summary{font-size:11px;line-height:1.35;overflow-wrap:anywhere}
+        .range-error{color:#b33b15}.range-summary{color:var(--color-text-2,#526174)}
         .advanced{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
         .advanced .ms-trigger{padding:3px 7px}
         .date-hint{font-size:11px;line-height:1.4;color:var(--color-text-2,#526174)}
@@ -552,7 +584,16 @@
           <div class="dates" role="group" aria-label="快捷日期（本地自然日）">
             <select class="date-field" aria-label="日期筛选依据" title="按更新时间或创建时间筛选"><option value="updatedAt">更新</option><option value="createdAt">创建</option></select>
             ${[...presets].map(([k,v]) => `<button class="quick-date" type="button" data-preset="${k}" aria-pressed="false" title="${v}；再次点击取消">${v}</button>`).join('')}
+            <button type="button" class="range-toggle" title="更多日期和自定义范围" aria-expanded="false" aria-controls="date-ranges">更多</button>
           </div>
+          <div class="range-box" id="date-ranges" hidden>
+            <div class="older-row">${[...olderPresets].map(([k,v]) => `<button class="quick-date" type="button" data-preset="${k}" aria-pressed="false">${v}</button>`).join('')}
+              <select class="older-mode" aria-label="历史快捷日期范围"><option value="day">仅当天</option><option value="through">当天及更早</option></select></div>
+            <div class="range-inputs"><label>开始日期<input class="range-start" type="date"></label><label>结束日期<input class="range-end" type="date"></label></div>
+            <div class="range-actions"><button type="button" class="range-apply">应用范围</button><button type="button" class="range-clear">清除日期</button></div>
+            <div class="range-error" role="alert" hidden></div>
+          </div>
+          <div class="range-summary" aria-live="polite" hidden></div>
           <div class="date-hint" hidden></div>
           <div class="advanced" id="advanced-filters" hidden>
             ${['status','milestone','label','people'].map(key => `<div class="filter-row ms" data-dd="${key}"></div>`).join('')}
@@ -576,6 +617,39 @@
 
     const advanced = $('.advanced'), toggle = $('.filter-toggle'), basis = $('.date-field'), dateHint = $('.date-hint');
     const chips = [...shadow.querySelectorAll('.quick-date')];
+    const rangeToggle = $('.range-toggle'), rangeBox = $('.range-box'), rangeSummary = $('.range-summary');
+    const startInput = $('.range-start'), endInput = $('.range-end'), rangeError = $('.range-error'), modeInput = $('.older-mode');
+    function showRangeBox(open) {
+      rangeBox.hidden = !open;
+      rangeToggle.setAttribute('aria-expanded', String(open));
+      rangeError.hidden = true;
+      startInput.value = rangeStart; endInput.value = rangeEnd;
+    }
+    function clearDateOnly() {
+      rangeStart = rangeEnd = ''; setStore(`${KEY}:range-start`, ''); setStore(`${KEY}:range-end`, '');
+      showRangeBox(false); changeDate('', dateField); rangeToggle.focus();
+    }
+    rangeToggle.addEventListener('click', () => { activeDropdown?.close(); showRangeBox(rangeBox.hidden); });
+    $('.range-clear').addEventListener('click', clearDateOnly);
+    function applyRange() {
+      const start = startInput.value, end = endInput.value;
+      if (startInput.validity.badInput || endInput.validity.badInput || !customBounds(start,end)) {
+        rangeError.textContent = start && end && start > end ? '开始日期不能晚于结束日期。' : '请至少填写一个有效的开始或结束日期。';
+        rangeError.hidden = false; return;
+      }
+      rangeStart = start; rangeEnd = end;
+      setStore(`${KEY}:range-start`, start); setStore(`${KEY}:range-end`, end);
+      showRangeBox(false); changeDate('custom',dateField); rangeToggle.focus();
+    }
+    $('.range-apply').addEventListener('click', applyRange);
+    rangeBox.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); showRangeBox(false); rangeToggle.focus(); }
+      else if (e.key === 'Enter' && [startInput,endInput].includes(e.target)) { e.preventDefault(); applyRange(); }
+    });
+    modeInput.value = olderMode;
+    modeInput.addEventListener('change', () => {
+      olderMode = modeInput.value; setStore(`${KEY}:older-mode`,olderMode); render(route(location.pathname));
+    });
     basis.value = dateField;
     toggle.addEventListener('click', () => {
       activeDropdown?.close();
@@ -589,7 +663,11 @@
       render(route(location.pathname));
     }
     basis.addEventListener('change', () => changeDate(datePreset, basis.value));
-    for (const chip of chips) chip.addEventListener('click', () => changeDate(chip.dataset.preset === datePreset ? '' : chip.dataset.preset, dateField));
+    for (const chip of chips) chip.addEventListener('click', () => {
+      const next = chip.dataset.preset === datePreset ? '' : chip.dataset.preset;
+      if (!olderPresets.has(chip.dataset.preset)) showRangeBox(false);
+      changeDate(next, dateField);
+    });
     search.value = query;
     if (dashboard) {
       refreshBtn.title = '重新读取当前面板已渲染的 Issue';
@@ -988,6 +1066,17 @@
         btn.setAttribute('aria-pressed', String(datePreset === btn.dataset.preset));
         btn.disabled = unavailable && !datePreset;
       }
+      const historical = olderPresets.has(datePreset), extraDate = historical || datePreset === 'custom';
+      rangeToggle.disabled = unavailable && !datePreset;
+      rangeToggle.classList.toggle('has-value', extraDate);
+      rangeSummary.hidden = !extraDate;
+      const fieldLabel = dateField === 'updatedAt' ? '更新' : '创建';
+      if (extraDate) {
+        const fmt = n => { const dt = new Date(n); return [dt.getFullYear(), String(dt.getMonth()+1).padStart(2,'0'), String(dt.getDate()).padStart(2,'0')].join('-'); };
+        const summary = historical ? `${olderPresets.get(datePreset)} · ${fmt(range[1]-1)}${olderMode === 'through' ? '及更早' : ' 当天'}` :
+          rangeStart && rangeEnd ? `${rangeStart} 至 ${rangeEnd}` : rangeStart ? `${rangeStart} 起` : `截至 ${rangeEnd}`;
+        rangeSummary.textContent = `${fieldLabel}：${summary}`;
+      }
       dateHint.hidden = !unavailable && !(datePreset && missing > 0);
       const fieldName = dateField === 'updatedAt' ? '更新时间' : '创建时间';
       dateHint.textContent = dateHint.hidden ? '' : unavailable ? (dashboard ? `当前视图未读到${fieldName}，请在表格中显示该列。` : `当前数据未提供${fieldName}。`) : `${missing} 条缺少${fieldName}，未计入日期结果。`;
@@ -1176,6 +1265,7 @@
 
     function clearAllFilters() {
       search.value = query = '';
+      rangeStart = rangeEnd = ''; setStore(`${KEY}:range-start`,''); setStore(`${KEY}:range-end`,''); showRangeBox(false);
       datePreset = ''; setStore(`${KEY}:date-preset`, '');
       statusSet = new Set();
       milestoneSet = new Set();
