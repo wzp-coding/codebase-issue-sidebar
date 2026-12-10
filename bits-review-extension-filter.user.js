@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bits Code Review · 文件扩展名批量筛选
 // @namespace    github.com/wzp-coding/codebase-issue-sidebar
-// @version      1.2.0
-// @description  批量勾选扩展名，一键排除 Test、E2E、Storybook、SVG，并在本机记住评审文件筛选。
+// @version      1.3.0
+// @description  支持 Bits 研发流程评审和仓库 MR：批量勾选扩展名，一键排除 Test、E2E、Storybook、SVG，并在本机记住筛选。
 // @match        https://bits.bytedance.net/*
 // @downloadURL  https://raw.githubusercontent.com/wzp-coding/codebase-issue-sidebar/master/bits-review-extension-filter.user.js
 // @updateURL    https://raw.githubusercontent.com/wzp-coding/codebase-issue-sidebar/master/bits-review-extension-filter.user.js
@@ -14,9 +14,22 @@
 (() => {
   'use strict';
   const groupSel='.arco-checkbox-group', popupSel='.arco-dropdown', barSel='[data-bits-extension-tools]';
-  const triggerSel='[class*="actionBarLeftFilter"] button';
+  const triggerSel='[class*="actionBarLeftFilter"] button,[class*="actionBarRightOperationsLeftSlot"] button';
   const norm=el=>(el?.textContent||'').trim().replace(/\s+/g,' ');
-  const route=()=>location.pathname.match(/^\/devops\/([^/]+)\/develop\/detail\/([^/]+)\/change\/([^/]+)\/changes(?:\/|$)/);
+  function route(path=location.pathname){
+    const dev=path.match(/^\/devops\/([^/]+)\/develop\/detail\/([^/]+)\/change\/([^/]+)\/changes(?:\/|$)/);
+    if(dev)return {kind:'devops',space:dev[1],review:dev.slice(1,4).join('/')};
+    const mr=path.match(/^\/code\/((?:[^/]+\/)+[^/]+)\/merge_requests\/(\d+)(?:\/(?:changes|diffs))?\/?$/);
+    return mr?{kind:'mr',repo:mr[1],review:mr[2]}:null;
+  }
+  function filesPane(){
+    for(const tab of document.querySelectorAll('[role="tab"][aria-selected="true"][id]')){
+      if(!/^(?:文件(?:变动|变更|改动)|(?:file )?changes|files changed|diffs)(?:\s*[·(（:]|\s*$)/i.test(norm(tab)))continue;
+      const panel=[...document.querySelectorAll('[role="tabpanel"][aria-labelledby]')].find(el=>el.getAttribute('aria-labelledby')===tab.id);
+      if(panel && !panel.closest('[hidden],[aria-hidden="true"]'))return panel;
+    }
+    return null;
+  }
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const prefix='bits-review-filters:v1:';
   const read=k=>{try{const v=JSON.parse(localStorage.getItem(k));return v && typeof v==='object' && !Array.isArray(v)?v:null;}catch{return null;}};
@@ -51,7 +64,12 @@
   }
   const names=chunks=>new Set(chunks.map(v=>v.trim()).filter(Boolean));
   const presetRules=ids=>new Set([...ids].flatMap(id=>presets.get(id)||[]));
-  function scope(){const r=route();return r && {space:prefix+'space:'+r[1],review:prefix+'review:'+r.slice(1,4).join('/')};}
+  function scope(){
+    const r=route();if(!r)return null;
+    // Keep existing DevOps memory intact; repository MRs use a separate namespace.
+    return r.kind==='devops'?{space:prefix+'space:'+r.space,review:prefix+'review:'+r.review,kind:r.kind}:
+      {space:prefix+'repo:'+r.repo,review:prefix+'mr:'+r.repo+'/'+r.review,kind:r.kind};
+  }
   function identify(group){
     if(!group?.isConnected || !group.closest(popupSel))return null;
     const section=group.parentElement,header=section?.previousElementSibling;
@@ -233,15 +251,21 @@
     }
     void restore();
   }
-  function scan(){frame=0;const keys=scope();if(!same(session,keys)){stop();session=keys;autoTried=false;autoButton=null;clearTimeout(autoRequest);}
+  function scan(){
+    frame=0;const keys=scope();
+    if(!same(session,keys)){stop();session=keys;autoTried=false;autoButton=null;clearTimeout(autoRequest);}
     if(!keys)return;
-    for(const g of document.querySelectorAll(`${popupSel} ${groupSel}`)){const section=identify(g);if(section&&!section.closest('[hidden],[aria-hidden="true"]')){mount(g,section,keys);return;}}
+    const pane=keys.kind==='mr'?filesPane():document;
+    if(!pane){stop();autoTried=false;autoButton=null;clearTimeout(autoRequest);return;}
+    for(const g of pane.querySelectorAll(`${popupSel} ${groupSel}`)){
+      const section=identify(g);
+      if(section&&!section.closest('[hidden],[aria-hidden="true"]')){mount(g,section,keys);return;}
+    }
     stop();
     if(autoTried||(!read(keys.space)&&!read(keys.review)))return;
-    // Bits mounts the controls lazily. Open only the verified file-filter trigger,
-    // once per review, and close only our own popup unless the user interacts.
-    const b=[...document.querySelectorAll(triggerSel)].find(el=>el.querySelector('.force-icon-filter')&&!el.disabled&&el.getClientRects().length);
-    if(b){autoTried=true;autoButton=b;b.click();autoRequest=setTimeout(()=>{autoButton=null;},2500);}
+    // Narrow layouts put the same filter icon in the right operation slot.
+    const b=[...pane.querySelectorAll(triggerSel)].find(el=>el.querySelector('.force-icon-filter')&&!el.disabled&&el.getClientRects().length);
+    if(b){autoTried=true;autoButton=b;autoRequest=setTimeout(()=>{autoButton=null;},2500);b.click();}
   }
   function schedule(){if(!frame)frame=requestAnimationFrame(scan);}
   for(const event of ['pointerdown','keydown'])document.addEventListener(event,e=>{if(e.isTrusted){userEpoch++;autoButton=null;}},true);
@@ -249,8 +273,9 @@
     if(typeof document==='undefined'||typeof location==='undefined')return;
     if(!route()&&!ctx)return;
     if(ctx&&!ctx.bar.isConnected){schedule();return;}
-    for(const r of records){if(r.target.nodeType===1&&r.target.closest(popupSel)){schedule();return;}
+    for(const r of records){
+      if(r.target.nodeType===1&&(r.target.closest(popupSel)||r.target.matches('[role="tab"],[role="tabpanel"]'))){schedule();return;}
       for(const n of r.addedNodes)if(n.nodeType===1&&(n.matches(`${popupSel}, ${triggerSel}`)||n.querySelector(`${popupSel}, ${triggerSel}`))){schedule();return;}}
-  }).observe(document.documentElement,{subtree:true,childList:true});
+  }).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-selected','hidden','aria-hidden']});
   window.addEventListener('popstate',schedule);window.navigation?.addEventListener('currententrychange',schedule);scan();
 })();
