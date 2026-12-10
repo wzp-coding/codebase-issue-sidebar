@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bits Code Review · 文件扩展名批量筛选
 // @namespace    github.com/wzp-coding/codebase-issue-sidebar
-// @version      1.3.0
+// @version      1.3.1
 // @description  支持 Bits 研发流程评审和仓库 MR：批量勾选扩展名，一键排除 Test、E2E、Storybook、SVG，并在本机记住筛选。
 // @match        https://bits.bytedance.net/*
 // @downloadURL  https://raw.githubusercontent.com/wzp-coding/codebase-issue-sidebar/master/bits-review-extension-filter.user.js
@@ -17,8 +17,8 @@
   const triggerSel='[class*="actionBarLeftFilter"] button,[class*="actionBarRightOperationsLeftSlot"] button';
   const norm=el=>(el?.textContent||'').trim().replace(/\s+/g,' ');
   function route(path=location.pathname){
-    const dev=path.match(/^\/devops\/([^/]+)\/develop\/detail\/([^/]+)\/change\/([^/]+)\/changes(?:\/|$)/);
-    if(dev)return {kind:'devops',space:dev[1],review:dev.slice(1,4).join('/')};
+    const dev=path.match(/^\/devops\/([^/]+)\/develop\/detail\/([^/]+)\/change\/([^/]+)(?:(\/changes)(?:\/.*)?)?\/?$/);
+    if(dev)return {kind:'devops',space:dev[1],review:dev.slice(1,4).join('/'),needsFilesPane:!dev[4]};
     const mr=path.match(/^\/code\/((?:[^/]+\/)+[^/]+)\/merge_requests\/(\d+)(?:\/(?:changes|diffs))?\/?$/);
     return mr?{kind:'mr',repo:mr[1],review:mr[2]}:null;
   }
@@ -67,8 +67,8 @@
   function scope(){
     const r=route();if(!r)return null;
     // Keep existing DevOps memory intact; repository MRs use a separate namespace.
-    return r.kind==='devops'?{space:prefix+'space:'+r.space,review:prefix+'review:'+r.review,kind:r.kind}:
-      {space:prefix+'repo:'+r.repo,review:prefix+'mr:'+r.repo+'/'+r.review,kind:r.kind};
+    return r.kind==='devops'?{space:prefix+'space:'+r.space,review:prefix+'review:'+r.review,needsFilesPane:r.needsFilesPane}:
+      {space:prefix+'repo:'+r.repo,review:prefix+'mr:'+r.repo+'/'+r.review,needsFilesPane:true};
   }
   function identify(group){
     if(!group?.isConnected || !group.closest(popupSel))return null;
@@ -255,7 +255,7 @@
     frame=0;const keys=scope();
     if(!same(session,keys)){stop();session=keys;autoTried=false;autoButton=null;clearTimeout(autoRequest);}
     if(!keys)return;
-    const pane=keys.kind==='mr'?filesPane():document;
+    const pane=keys.needsFilesPane?filesPane():document;
     if(!pane){stop();autoTried=false;autoButton=null;clearTimeout(autoRequest);return;}
     for(const g of pane.querySelectorAll(`${popupSel} ${groupSel}`)){
       const section=identify(g);
