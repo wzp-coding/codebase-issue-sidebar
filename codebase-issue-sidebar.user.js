@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codebase Issue 侧栏 · 通用版
 // @namespace    codebase-issue-sidebar
-// @version      2.0.0
+// @version      2.0.1
 // @description  仓库 Issue 列表和详情使用全仓目录；Dashboard 使用当前视图已渲染的 Issue，支持跨仓跳转、搜索和按视图隔离。
 // @match        https://code.byted.org/*
 // @grant        none
@@ -381,7 +381,7 @@
     // Sidebar markup
     // ---------------------------------------------------------------------------
 
-    const SCRIPT_VERSION = '2.0.0';
+    const SCRIPT_VERSION = '2.0.1';
     const host = document.createElement('aside');
     host.setAttribute('aria-label', 'Issue 目录');
     host.dataset.codebaseIssueSidebarVersion = SCRIPT_VERSION;
@@ -773,59 +773,52 @@
     // content, never reload the page (which would rebuild the directory too).
     // ---------------------------------------------------------------------------
 
-    const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     function resolveInternalUrl(href) {
+      if (!href) return null;
       try {
-        const url = new URL(href, location.origin);
+        const url = new URL(href, document.baseURI);
         return url.origin === location.origin ? url : null;
       } catch { return null; }
     }
-    // The app already renders real <a> tags for visible issues; replaying the
-    // click on one lets the site's own router handle navigation exactly as it
-    // does for in-list clicks.
-    function findRealLink(pathname) {
-      for (const anchor of document.querySelectorAll('a[href]')) {
-        if (host.contains(anchor) || !anchor.isConnected) continue;
-        const url = resolveInternalUrl(anchor.getAttribute('href'));
-        if (url?.pathname === pathname) return anchor;
-      }
-      return null;
+    function replayRouterLink(anchor) {
+      // Let delegated SPA handlers see a normal, uncanceled click. Cancel only
+      // the browser default at the end of bubbling, not during capture.
+      const click = new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window, button: 0 });
+      let claimed = false, guarded = false;
+      const guard = event => {
+        if (event !== click || (event.currentTarget !== window && !event.cancelBubble)) return;
+        claimed = event.defaultPrevented;
+        guarded = true;
+        event.preventDefault();
+      };
+      const chain = [];
+      for (let node = anchor; node; node = node.parentNode) chain.push(node);
+      chain.push(window);
+      for (const node of chain) node.addEventListener('click', guard);
+      try { anchor.dispatchEvent(click); }
+      finally { for (const node of chain) node.removeEventListener('click', guard); }
+      return guarded ? claimed : click.defaultPrevented;
     }
-    async function spaNavigate(href) {
+    function spaNavigate(href, source) {
       const target = resolveInternalUrl(href);
-      if (!target || !isCurrent() || route(target.pathname).repoPath !== REPO_PATH) return;
-      if (location.pathname === target.pathname) return; // already there
-      const fingerprint = () => (main ? main.innerHTML.length : -1);
-      const before = fingerprint();
+      const dest = target && route(target.pathname);
+      if (!isCurrent() || dest?.type !== 'issue' || (!dashboard && dest.repoPath !== REPO_PATH)) return;
+      const start = location.href;
+      if (start === target.href) return;
+      const real = source?.tagName === 'A' && source.isConnected && source.href === target.href ? source :
+        Array.from((main || document).querySelectorAll('a[href]')).find(a => a.href === target.href);
+      if (real && !real.hasAttribute('download') && (!real.target || real.target === '_self') &&
+          replayRouterLink(real)) return; // The site owns this navigation, including async renders or drawers.
+      if (!isCurrent() || location.href !== start) return;
 
-      const real = findRealLink(target.pathname);
-      if (real) {
-        // Stop a hard navigation if the page has no client handler for it.
-        const guard = (event) => {
-          if (event.target === real || real.contains(event.target)) event.preventDefault();
-        };
-        document.addEventListener('click', guard, true);
-        try {
-          real.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, button: 0 }));
-        } finally {
-          document.removeEventListener('click', guard, true);
-        }
-        await waitMs(300);
-        if (!isCurrent()) return;
-      }
-
-      // Fallback: drive the History API directly and let the router react to popstate.
-      if (location.pathname !== target.pathname) {
-        history.pushState({}, '', target.pathname + target.search);
-        window.dispatchEvent(new PopStateEvent('popstate', {}));
-        await waitMs(350);
-      }
-
-      // Last resort when the SPA never re-rendered: keep a normal navigation.
-      if (isCurrent() && location.pathname === target.pathname && fingerprint() === before) {
-        await waitMs(400);
-        if (isCurrent() && location.pathname === target.pathname && fingerprint() === before) location.assign(target.pathname + target.search);
-      }
+      // Completed issues can be absent from the native list. Emit one history
+      // transition; never infer failure from DOM size, timing or the issue status.
+      const prev = history.state;
+      const state = Number.isInteger(prev?.idx)
+        ? { idx: prev.idx + 1, key: Math.random().toString(36).slice(2, 10), usr: null }
+        : null;
+      history.pushState(state, '', target.href);
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     }
     function isPlainLeftClick(event) {
       return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
@@ -1020,18 +1013,13 @@
         // Client-side navigation: swap only the page content, keep the directory.
         link.addEventListener('click', (event) => {
           if (!isPlainLeftClick(event) || event.defaultPrevented) return; // let the browser open a new tab etc.
-          if (dashboard) {
-            // Keep the site's own navigation (including drawers). Native links also
-            // retain normal middle-click / open-in-new-tab behavior.
-            const source = rowTargets.get(item.key);
-            if (isCurrent() && source?.isConnected && (rowOnly || source.tagName === 'A')) {
-              event.preventDefault();
-              source.click();
-            }
+          event.preventDefault();
+          const source = dashboard ? rowTargets.get(item.key) : null;
+          if (rowOnly) {
+            if (isCurrent() && source?.isConnected) source.click(); // native drawer without a URL
             return;
           }
-          event.preventDefault();
-          if (current.id !== item.id) void spaNavigate(link.getAttribute('href'));
+          spaNavigate(link.href, source);
         });
 
         // Every item always carries its status badge and labels.
