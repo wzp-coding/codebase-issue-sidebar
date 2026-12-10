@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Bits Code Review · 文件扩展名批量筛选
 // @namespace    github.com/wzp-coding/codebase-issue-sidebar
-// @version      1.1.0
-// @description  批量勾选文件扩展名，并在本机记住评审文件筛选：扩展名和展示选项按空间复用，路径按评审保存。
+// @version      1.2.0
+// @description  批量勾选扩展名，一键排除 Test、E2E、Storybook、SVG，并在本机记住评审文件筛选。
 // @match        https://bits.bytedance.net/*
 // @downloadURL  https://raw.githubusercontent.com/wzp-coding/codebase-issue-sidebar/master/bits-review-extension-filter.user.js
 // @updateURL    https://raw.githubusercontent.com/wzp-coding/codebase-issue-sidebar/master/bits-review-extension-filter.user.js
@@ -25,6 +25,32 @@
   const own=(v,k)=>Object.prototype.hasOwnProperty.call(v,k);
   const typeLabels=new Map([['展示删除的文件','deleted'],['展示已查看的文件','viewed'],['展示与我无关的文件','unrelated'],['Show deleted files','deleted'],['Show viewed files','viewed'],['Show unrelated files','unrelated']]);
   const pathHints=new Map([['src/**,lib/**','include'],['spec/**','exclude']]);
+  const presets=new Map([
+    ['Test',['**/test/**','**/tests/**','**/__tests__/**','**/*.test.*','**/*.spec.*']],
+    ['E2E',['**/e2e/**','**/*.e2e.*']],
+    ['Storybook',['**/.storybook/**','**/storybook/**','**/stories/**','**/*.stories.*']],
+    ['SVG',['**/*.svg','**/*.SVG']],
+  ]);
+  // Split only top-level separators; keep existing brace/extglob expressions,
+  // character classes and escaped commas in a user's manual patterns intact.
+  function patterns(value){
+    const chunks=[];let start=0,brace=0,paren=0,inClass=false,escaped=false;
+    for(let i=0;i<value.length;i++){
+      const c=value[i];
+      if(escaped){escaped=false;continue;}
+      if(c==='\\'){escaped=true;continue;}
+      if(inClass){if(c===']')inClass=false;continue;}
+      if(c==='[')inClass=true;
+      else if(c==='{')brace++;
+      else if(c==='}'&&brace)brace--;
+      else if(c==='(')paren++;
+      else if(c===')'&&paren)paren--;
+      else if(c===','&&!brace&&!paren){chunks.push(value.slice(start,i));start=i+1;}
+    }
+    chunks.push(value.slice(start));return chunks;
+  }
+  const names=chunks=>new Set(chunks.map(v=>v.trim()).filter(Boolean));
+  const presetRules=ids=>new Set([...ids].flatMap(id=>presets.get(id)||[]));
   function scope(){const r=route();return r && {space:prefix+'space:'+r[1],review:prefix+'review:'+r.slice(1,4).join('/')};}
   function identify(group){
     if(!group?.isConnected || !group.closest(popupSel))return null;
@@ -55,7 +81,7 @@
   const same=(a,b)=>a?.review===b?.review;
   function stop(){if(ctx){ctx.cancel();ctx=null;}}
   function mount(group,section,keys){
-    if(ctx?.section===section && ctx.bar.isConnected && same(keys,ctx.keys))return;
+    if(ctx?.section===section && ctx.bar.isConnected && same(keys,ctx.keys)){ctx.attachQuick();return;}
     stop();
     const panel=section.parentElement,bar=document.createElement('div'),status=document.createElement('span');
     const abort=new AbortController(), signal=abort.signal;
@@ -64,7 +90,7 @@
     const buttons=[];let busy=false, replay=false, generation=0;
     const on=(node,type,fn,capture=false)=>node.addEventListener(type,fn,{capture,signal});
     const setStatus=s=>{if(status.textContent!==s)status.textContent=s;};
-    function lock(value){busy=value; buttons.forEach(b=>b.disabled=value);}
+    function lock(value){busy=value; buttons.forEach(b=>b.disabled=value);renderQuick();}
     function result(ok){setStatus(ok?'已记住':'本地存储不可用');}
     function saveExt(fallback){
       const g=live();if(!g)return;
@@ -101,7 +127,69 @@
     function forget(){const a=write(keys.space,null),b=write(keys.review,null);setStatus(a&&b?'已忘记':'本地存储不可用');}
     make('忘记','清除本空间的扩展名、展示选项和本评审的路径记忆，不改变当前勾选',forget);
     bar.append(status);section.insertBefore(bar,group);
-    ctx={section,bar,keys,cancel:()=>{generation++;abort.abort();bar.remove();}};
+    const quick=document.createElement('div');
+    quick.setAttribute('role','group');quick.setAttribute('aria-label','常用排除规则');
+    quick.style.cssText='display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:6px';
+    const quickButtons=new Map();
+    const savedPaths=read(keys.review)||{};
+    let enabledPresets=new Set(Array.isArray(savedPaths.presets)?savedPaths.presets.filter(id=>presets.has(id)):[]);
+    let owned=new Set(Array.isArray(savedPaths.presetRules)?savedPaths.presetRules.filter(rule=>presetRules(presets.keys()).has(rule)):[]);
+    function renderQuick(){
+      const all=enabledPresets.size===presets.size;
+      const label=all?'取消一键排除':'一键排除';
+      const main=quickButtons.get('all');
+      if(main.textContent!==label)main.textContent=label;
+      for(const [id,b] of quickButtons){
+        const active=id==='all'?all:enabledPresets.has(id);
+        b.setAttribute('aria-pressed',String(active));
+        b.style.color=active?'#165dff':'var(--color-text-1,#1d2939)';
+        b.style.background=active?'#e8f3ff':'var(--color-bg-2,#fff)';
+        b.disabled=busy;
+      }
+    }
+    function trackManual(value){
+      const existing=names(patterns(value));
+      owned=new Set([...owned].filter(rule=>existing.has(rule)));
+      enabledPresets=new Set([...enabledPresets].filter(id=>presets.get(id).every(rule=>existing.has(rule))));
+      renderQuick();
+    }
+    function saveExclude(value){
+      return write(keys.review,{...(read(keys.review)||{}),exclude:value,presets:[...enabledPresets],presetRules:[...owned]});
+    }
+    function selectPreset(id){
+      const input=fields(section).get('exclude');if(!input)return;
+      const current=input.value;
+      trackManual(current);
+      if(id==='all')enabledPresets=enabledPresets.size===presets.size?new Set():new Set(presets.keys());
+      else if(enabledPresets.has(id))enabledPresets.delete(id);else enabledPresets.add(id);
+      const required=presetRules(enabledPresets);
+      // Only delete tokens inserted by this script. A rule that was already in
+      // the input before applying a preset belongs to the user, even if it matches.
+      const parts=patterns(current).filter(p=>!owned.has(p.trim())||required.has(p.trim()));
+      const present=names(parts);
+      const added=[...required].filter(p=>!present.has(p));
+      owned=new Set([...owned].filter(p=>required.has(p)&&present.has(p)).concat(added));
+      const base=parts.join(',');
+      const next=added.length?(base.trim()?base.replace(/(?:,\s*)+$/,'')+',':'')+added.join(','):base;
+      replay=true;try{setText(input,next);}finally{replay=false;}
+      renderQuick();result(saveExclude(next));
+    }
+    for(const id of ['all',...presets.keys()]){
+      const b=document.createElement('button');b.type='button';b.textContent=id==='all'?'一键排除':id;
+      b.title=id==='all'?'批量切换四类文件，只改文件不包括条件':presets.get(id).join(', ');
+      b.style.cssText='font:inherit;font-size:12px;line-height:19px;padding:0 6px;cursor:pointer;border:1px solid var(--color-border-2,#d5dbe3);border-radius:4px';
+      on(b,'click',e=>{e.preventDefault();e.stopPropagation();if(enabled()&&!busy)selectPreset(id);});
+      quickButtons.set(id,b);quick.append(b);
+    }
+    function attachQuick(){
+      const input=fields(section).get('exclude');if(!input){quick.remove();return;}
+      // Keep the buttons just under the field, without inserting inside a label.
+      let row=input;
+      while(row.parentElement&&row.parentElement!==section)row=row.parentElement;
+      if(row.nextElementSibling!==quick)row.after(quick);
+    }
+    renderQuick();attachQuick();
+    ctx={section,bar,keys,attachQuick,cancel:()=>{generation++;abort.abort();bar.remove();quick.remove();}};
     function interact(){if(busy){generation++;lock(false);}}
     // Capture before React re-renders the input; never sample review checkboxes outside the filter.
     on(panel,'change',e=>{
@@ -109,9 +197,23 @@
       if(boxes(g).includes(t)){interact();result(saveExt());return;}
       for(const [k,el] of switches(section))if(el===t){interact();const prefs=read(keys.space)||{};prefs.types={...object(prefs.types),[k]:el.checked};result(write(keys.space,prefs));return;}
     },true);
-    function savePath(e){if(replay||!enabled())return;for(const [k,el] of fields(section))if(el===e.target){interact();result(write(keys.review,{...(read(keys.review)||{}),[k]:el.value}));return;}}
+    function savePath(e){
+      if(replay||!enabled())return;
+      for(const [k,el] of fields(section))if(el===e.target){
+        interact();
+        if(k==='exclude'){trackManual(el.value);result(saveExclude(el.value));}
+        else result(write(keys.review,{...(read(keys.review)||{}),[k]:el.value}));
+        return;
+      }
+    }
     on(section,'input',savePath,true);on(section,'change',savePath,true);
-    on(panel,'click',e=>{const b=e.target.closest?.('button');if(b && section.previousElementSibling?.contains(b) && /^(重置|reset)$/i.test(norm(b))){interact();forget();}},true);
+    on(panel,'click',e=>{
+      const b=e.target.closest?.('button');
+      if(b && section.previousElementSibling?.contains(b) && /^(重置|reset)$/i.test(norm(b))){
+        interact();forget();
+        setTimeout(()=>{if(enabled())trackManual(fields(section).get('exclude')?.value||'');},0);
+      }
+    },true);
     // Restore once for this panel instance; matching by extension avoids row-order bugs.
     async function restore(){const prefs=read(keys.space)||{},paths=read(keys.review)||{};const g=live();if(!g)return;
       const gen=++generation,ok=()=>!!live()&&gen===generation;
